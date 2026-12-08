@@ -19,17 +19,27 @@ With --digest OUTDIR it also writes, for every log stream, a compact digest for 
   * frequent line templates (--spam-count or more lines of one template in a file, or matching --drop) are
     taken out of the body; the file's header lists each with its count, line and time range, and a
     "[suppressed ...]" marker stands at its first line in the body;
-  * timestamps and [tid=N] are removed from the lines; every body line starts with its ORIGINAL line number,
-    so the planner can go back to the source (sed -n 'A,Bp' file);
+  * timestamps and [tid=N] are removed, UUIDs shortened to their first 8 hex digits and runs of spaces
+    collapsed; every body line starts with its ORIGINAL line number, so the planner can go back to the
+    source (sed -n 'A,Bp' file);
   * identical lines are folded into their first one: "[xN, last L.. @time]";
   * a template with more than --max-variants different lines keeps the first ones, then one marker;
   * lines longer than --max-line-chars are cut;
+  * JSON dumps (a JSON object or array of --json-min-chars or more after "=" or ":", e.g. "cJSON Report = {")
+    go to OUTDIR/json_dump.tsv (time, digest, line, key, sha256, length, the JSON); the line keeps
+    "<json in json_dump.tsv>" and folds like any other;
+  * periodic ovsdb dumps ("#ovsdb-client dump" blocks between "*****" lines, e.g. ovsMeshDebugLogs.txt): the
+    full first and last state go to OUTDIR/snapshots/, the body keeps only what changed between snapshots
+    (rows added / removed, non-numeric values changed, ovs-vsctl show lines), and the header sums up the
+    numeric counters (first -> last value);
   * the body is split into about --blocks blocks, each opened by "=== Bnn | L..L | time .. time ===", and
     the header has the block table: read from the block of the problem's time, then go back block by block.
 
-  OUTDIR also gets index.txt (every digest with its size and time span) and templates.tsv (every line
-  template of the run with a stable id - a hash of the template - its count, tokens, and where it was
-  suppressed), for you, for the planner, and to compare two runs (an incident against a reproduction).
+  OUTDIR also gets index.txt (every digest with its size and time span, and how to read them), templates.tsv
+  (every line template of the run with a stable id - a hash of the template - its count, tokens and where it
+  was suppressed: to compare two runs, an incident against a reproduction) and timeline.txt: every digest's
+  lines merged in time order ("HH:MM:SS [NNN:line] text", NNN = the digest's number), without suppressed
+  templates, JSON dumps and ovsdb counters, also split into navigation blocks.
 
 Token counts are exact for the tokenizer used; times and KV sizes are planning estimates.
 
@@ -67,6 +77,7 @@ import zipfile
 from array import array
 from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime
 
 DEFAULT_REPO = "thinkingmachines/Inkling-2-Mini"
 HF_URL = "https://huggingface.co/{repo}/resolve/main/tokenizer.json"
@@ -110,6 +121,9 @@ TS_SCAN_CHARS = 96
 TID_FIELD = re.compile(r"\s*\[tid=\d+\]")
 FRACTION = re.compile(r"[.,]\d+")
 CLOCK = re.compile(r"\d{2}:\d{2}:\d{2}")
+UUID_RX = re.compile(r"\b([0-9a-fA-F]{8})-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+SPACE_RUN = re.compile(r" {3,}")
+JSON_START = re.compile(r"[=:]\s*(?=[\[{])")
 # Aggressive templating (one example per template = a lower bound for what a smart pre-filter could keep).
 TEMPLATE_SUBS = [
     (re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"), "<UUID>"),
@@ -124,6 +138,19 @@ LEVEL_WORDS = re.compile(
     r"exception|assert(?:ion)?|segfault|crash(?:ed)?|core ?dump|abort(?:ed)?|reboot(?:ing)?)\b",
     re.I,
 )
+MONTHS = {m: i for i, m in enumerate(("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+                                      "Nov", "Dec"), 1)}
+RX_RDK = re.compile(r"^(\d{2})(\d{2})(\d{2})-(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?$")
+RX_ISO = re.compile(r"^(\d{4})[-/.](\d{2})[-/.](\d{2})[T\s_](\d{2}):(\d{2}):(\d{2})(?:[.,](\d+))?")
+RX_YSYS = re.compile(r"^(\d{4})\s+([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?$")
+RX_SYS = re.compile(r"^([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?$")
+# ovsdb dumps
+SNAP_SEP = re.compile(r"^\*{20,}\s*$")
+OVS_TABLE = re.compile(r"^(\S+) table$")
+OVS_DASH = re.compile(r"^-+(?: -+)*\s*$")
+OVS_LABELS = ("name", "if_name", "ssid", "radio_name", "mac", "key", "id")
+EMPTY_VALUES = ("", "[]", "{}", '""')
+MAP_ITEM = re.compile(r'\s*([^=,{}\s]+)=("(?:[^"\\]|\\.)*"|[^,{}]*)\s*(?:,|$)')
 
 
 class BinaryInput(Exception):
@@ -193,7 +220,7 @@ def resolve_tokenizer_path(args: argparse.Namespace) -> str:
 def download_tokenizer(repo: str, dest: str) -> None:
     url = HF_URL.format(repo=repo)
     print(f"downloading {url} ...", file=sys.stderr)
-    req = urllib.request.Request(url, headers={"User-Agent": "rdk-log-tokens/1.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "rdk-log-tokens/1.2"})
     if os.environ.get("HF_TOKEN"):
         req.add_header("Authorization", f"Bearer {os.environ['HF_TOKEN']}")
     os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -308,6 +335,44 @@ def short_ts(ts: str | None) -> str:
     return FRACTION.sub("", ts) if ts else "?"
 
 
+def parse_ts(ts: str | None, year_hint: int) -> datetime | None:
+    """A sortable time for the timestamp forms above (a syslog stamp has no year: year_hint is used)."""
+    if not ts:
+        return None
+
+    def micro(frac: str | None) -> int:
+        return int((frac or "0")[:6].ljust(6, "0"))
+
+    try:
+        m = RX_RDK.match(ts)
+        if m:
+            y, mo, d, h, mi, s, f = m.groups()
+            return datetime(2000 + int(y), int(mo), int(d), int(h), int(mi), int(s), micro(f))
+        m = RX_ISO.match(ts)
+        if m:
+            y, mo, d, h, mi, s, f = m.groups()
+            return datetime(int(y), int(mo), int(d), int(h), int(mi), int(s), micro(f))
+        m = RX_YSYS.match(ts)
+        if m and m.group(2) in MONTHS:
+            y, mon, d, h, mi, s, f = m.groups()
+            return datetime(int(y), MONTHS[mon], int(d), int(h), int(mi), int(s), micro(f))
+        m = RX_SYS.match(ts)
+        if m and m.group(1) in MONTHS:
+            mon, d, h, mi, s, f = m.groups()
+            return datetime(year_hint, MONTHS[mon], int(d), int(h), int(mi), int(s), micro(f))
+    except ValueError:
+        return None
+    return None
+
+
+def ts_year(ts: str) -> int | None:
+    m = RX_RDK.match(ts)
+    if m:
+        return 2000 + int(m.group(1))
+    m = RX_ISO.match(ts) or RX_YSYS.match(ts)
+    return int(m.group(1)) if m else None
+
+
 def template_of(line: str) -> str:
     for rx, rep in TEMPLATE_SUBS:
         line = rx.sub(rep, line)
@@ -318,12 +383,214 @@ def template_id(template: str) -> str:
     return hashlib.sha1(template.encode("utf-8", "replace")).hexdigest()[:8]
 
 
+def split_json(text: str, min_chars: int) -> tuple[str, str | None, str | None]:
+    """(the line with a long JSON dump replaced by a reference, the dump's key, the dump) - or the line alone."""
+    if min_chars <= 0:
+        return text, None, None
+    for m in JSON_START.finditer(text):
+        blob = text[m.end():]
+        if len(blob) >= min_chars:
+            return text[:m.end()] + "<json in json_dump.tsv>", text[:m.start()].strip()[-80:], blob
+    return text, None, None
+
+
 @dataclass
 class FileStat:
     name: str
     lines: int = 0
     tokens: int = 0
     bytes: int = 0
+
+
+# ---------------------------------------------------------------------------------------------------- ovsdb dumps
+def find_ovsdb_snapshots(lines: list[str]) -> list[tuple[int, int, list[str]]]:
+    """(index of the "*****" line, index past the snapshot, its lines) of every ovsdb-client dump snapshot."""
+    seps = [i for i, ln in enumerate(lines) if SNAP_SEP.match(ln)]
+    if len(seps) < 2 or not any(ln.startswith("#ovsdb-client dump") for ln in lines):
+        return []
+    out = []
+    for k, s in enumerate(seps):
+        e = seps[k + 1] if k + 1 < len(seps) else len(lines)
+        body = lines[s + 1:e]
+        if any(ln.startswith("#ovsdb-client dump") for ln in body):
+            out.append((s, e, body))
+    return out
+
+
+def parse_ovsdb(body: list[str]) -> tuple[str | None, dict, list[str]]:
+    """(the snapshot's date line, {table: (columns, {_uuid: {column: value}})}, its other text lines)."""
+    date, tables, text, i, in_text = None, {}, [], 0, False
+    while i < len(body):
+        ln = body[i]
+        if date is None and ln.strip() and not ln.startswith("#") and TS_ANY.search(ln):
+            date = ln.strip()
+            i += 1
+            continue
+        if ln.startswith("#ovsdb-client dump"):
+            i += 1
+            continue
+        if ln.startswith("#"):          # e.g. "#ovs-vsctl show": free text from here on
+            in_text = True
+            i += 1
+            continue
+        m = None if in_text else OVS_TABLE.match(ln)
+        if m and i + 2 < len(body) and OVS_DASH.match(body[i + 2]):
+            starts = [mm.start() for mm in re.finditer(r"-+", body[i + 2])]
+
+            def cut(s: str, starts: list[int] = starts) -> list[str]:
+                return [s[a:(starts[k + 1] if k + 1 < len(starts) else None)].strip() for k, a in enumerate(starts)]
+
+            cols, rows, j = cut(body[i + 1]), {}, i + 3
+            while j < len(body) and body[j].strip():
+                v = cut(body[j])
+                rows[v[0]] = dict(zip(cols, v))
+                j += 1
+            tables[m.group(1)] = (cols, rows)
+            i = j + 1
+            continue
+        if ln.strip():
+            text.append(UUID_RX.sub(r"\1", ln.rstrip()))
+        i += 1
+    return date, tables, text
+
+
+def parse_map(value: str | None) -> dict | None:
+    if value is None:
+        return None
+    s = value.strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        return None
+    inner, out, pos = s[1:-1].strip(), {}, 0
+    while pos < len(inner):
+        m = MAP_ITEM.match(inner, pos)
+        if not m or m.end() == pos:
+            return None
+        out[m.group(1)] = m.group(2).strip()
+        pos = m.end()
+    return out
+
+
+def as_number(value: str | None):
+    if value is None:
+        return None
+    v = value.strip().strip('"')
+    try:
+        return int(v)
+    except ValueError:
+        try:
+            return float(v) if re.fullmatch(r"-?\d+\.\d+", v) else None
+        except ValueError:
+            return None
+
+
+def human(n) -> str:
+    a = abs(n)
+    for div, suffix in ((1e9, "G"), (1e6, "M"), (1e4, "K")):
+        if a >= div:
+            return f"{n / div:.1f}{suffix}" if suffix != "K" else f"{n / 1e3:.1f}K"
+    return f"{n:g}" if isinstance(n, float) else str(n)
+
+
+def ovs_label(row: dict) -> str:
+    for c in OVS_LABELS:
+        v = row.get(c, "").strip('"')
+        if v and v not in EMPTY_VALUES:
+            return v[:40]
+    return ""
+
+
+def ovs_row_name(table: str, uid: str, row: dict) -> str:
+    lab = ovs_label(row)
+    return f"{table} {uid[:8]}" + (f"({lab})" if lab else "")
+
+
+def ovs_compact(cols: list[str], row: dict) -> str:
+    parts = []
+    for c in cols[1:]:
+        v = row.get(c, "")
+        if v not in EMPTY_VALUES:
+            parts.append(c + "=" + UUID_RX.sub(r"\1", v))
+    return "; ".join(parts)
+
+
+def ovs_changes(prev: dict, cur: dict, counters: dict) -> list[str]:
+    """Row-level events between two parsed snapshots; numeric changes go to counters instead."""
+    events = []
+
+    def short(v: str | None) -> str:
+        if v is None:
+            return "none"
+        v = UUID_RX.sub(r"\1", v)
+        return v if len(v) <= 60 else v[:60] + "..."
+
+    def counter(key: tuple, a, b) -> None:
+        c = counters.get(key)
+        if c is None:
+            counters[key] = [a, b, 1, 1 if b < a else 0]
+        else:
+            c[1] = b
+            c[2] += 1
+            c[3] += 1 if b < a else 0
+
+    for t in sorted(set(prev) | set(cur)):
+        pcols, prows = prev.get(t, ([], {}))
+        ccols, crows = cur.get(t, ([], {}))
+        for u in sorted(set(prows) | set(crows)):
+            a, b = prows.get(u), crows.get(u)
+            if a == b:
+                continue
+            if a is None:
+                events.append(f"+ {ovs_row_name(t, u, b)}: {ovs_compact(ccols, b)}")
+                continue
+            if b is None:
+                events.append(f"- {ovs_row_name(t, u, a)}")
+                continue
+            ev = []
+            name = ovs_row_name(t, u, b)
+            for c in ccols:
+                va, vb = a.get(c), b.get(c)
+                if va == vb:
+                    continue
+                ma, mb = parse_map(va), parse_map(vb)
+                if ma is not None and mb is not None:
+                    for k in sorted(set(ma) | set(mb)):
+                        xa, xb = ma.get(k), mb.get(k)
+                        if xa == xb:
+                            continue
+                        na, nb = as_number(xa), as_number(xb)
+                        if na is not None and nb is not None:
+                            counter((name, f"{c}.{k}"), na, nb)
+                        else:
+                            ev.append(f"{c}.{k} {short(xa)}->{short(xb)}")
+                    continue
+                na, nb = as_number(va), as_number(vb)
+                if na is not None and nb is not None:
+                    counter((name, c), na, nb)
+                else:
+                    ev.append(f"{c} {short(va)}->{short(vb)}")
+            if ev:
+                events.append(f"{name}: " + "; ".join(ev))
+    return events
+
+
+def ovs_state_text(title: str, tables: dict, text: list[str]) -> str:
+    out = [f"# {title}", "# UUIDs shortened to 8 hex digits; empty values ([] {} \"\") left out"]
+    empty = []
+    for t in sorted(tables):
+        cols, rows = tables[t]
+        if not rows:
+            empty.append(t)
+            continue
+        out.append(f"## {t} ({len(rows)} row{'s' if len(rows) != 1 else ''})")
+        for u, row in rows.items():
+            lab = ovs_label(row)
+            out.append(f"{u[:8]}" + (f"({lab})" if lab else "") + ": " + ovs_compact(cols, row))
+    if empty:
+        out.append(f"## empty tables ({len(empty)}): " + ", ".join(empty))
+    if text:
+        out.append("## other text (e.g. ovs-vsctl show)")
+        out.extend(text)
+    return "\n".join(out) + "\n"
 
 
 # ---------------------------------------------------------------------------------------------------- statistics
@@ -414,8 +681,28 @@ def _safe_name(stream_name: str) -> str:
     return base or "stream"
 
 
+def _short_name(stream_name: str, parts: int = 3) -> str:
+    bits = re.split(r"[/\\]", stream_name.split("!")[-1])
+    return "/".join(p for p in bits[-parts:] if p not in ("", "."))
+
+
+def partition(toks: list[int], n_blocks: int, min_block: int) -> list[tuple[int, int]]:
+    """Consecutive ranges of about equal tokens: about n_blocks of them, none under min_block (but the last)."""
+    total = sum(toks)
+    target = max(min_block, -(-total // max(1, n_blocks)))
+    blocks, start, cur = [], 0, 0
+    for i, n in enumerate(toks):
+        if cur and cur + n > target:
+            blocks.append((start, i))
+            start, cur = i, 0
+        cur += n
+    if toks:
+        blocks.append((start, len(toks)))
+    return blocks
+
+
 class Digester:
-    """Writes one digest a log stream (see the module's docstring), then index.txt and templates.tsv."""
+    """Writes one digest a log stream (see the module's docstring), then index.txt, templates.tsv, timeline.txt."""
 
     def __init__(self, counter: TokenCounter, args: argparse.Namespace):
         self.c = counter
@@ -426,26 +713,59 @@ class Digester:
         self.n_blocks = max(1, args.blocks)
         self.min_block = args.min_block_tokens
         self.line_time = args.line_time
+        self.json_min = args.json_min_chars
+        self.full_uuids = args.full_uuids
+        self.keep_spaces = args.keep_spaces
         self.keep = _rules(args.keep, args.keep_file)
         self.drop = _rules(args.drop, args.drop_file)
+        self.timeline = not args.no_timeline
+        self.tl_exclude = re.compile(args.timeline_exclude) if args.timeline_exclude else None
         self.index: list[dict] = []
         self.templates: dict[str, dict] = {}
+        self.tl: list[tuple[str, int, int, str]] = []   # (timestamp, digest no, line no, text)
+        self.years: Counter = Counter()
+        self.json_rows = 0
+        self._json_f = None
+        self.ovs_streams = 0
         os.makedirs(self.out, exist_ok=True)
 
+    # -- small helpers
     def _cut(self, text: str) -> str:
         if self.max_chars and len(text) > self.max_chars:
             return f"{text[:self.max_chars]} ...[+{len(text) - self.max_chars} chars]"
         return text
 
-    def _line(self, no: int, ts: str | None, text: str) -> str:
+    def _norm(self, text: str) -> str:
+        if not self.full_uuids:
+            text = UUID_RX.sub(r"\1", text)
+        if not self.keep_spaces:
+            text = SPACE_RUN.sub("  ", text)
+        return text
+
+    def _json_out(self):
+        if self._json_f is None:
+            self._json_f = open(os.path.join(self.out, "json_dump.tsv"), "w", encoding="utf-8")
+            self._json_f.write("time\tdigest\tline\tkey\tsha256_12\tchars\tjson\n")
+        return self._json_f
+
+    def _render(self, no: int, ts: str | None, text: str) -> str:
         if self.line_time and ts:
             m = CLOCK.search(ts)
             if m:
                 return f"{no}| {m.group(0)} {text}"
         return f"{no}| {text}"
 
+    # -- one log stream
     def add(self, name: str, lines: list[str], raw_counts: list[int]) -> None:
-        # ---- parse: (line no, raw, text without timestamp / tid, effective timestamp, template id, raw tokens)
+        idx = len(self.index) + 1
+        safe = _safe_name(name)
+        snaps = find_ovsdb_snapshots(lines)
+        in_snap = bytearray(len(lines) + 2)
+        for s, e, _ in snaps:
+            for i in range(s, e):
+                in_snap[i + 1] = 1
+
+        # ---- parse: (line no, raw, text, effective timestamp, template id, raw tokens, a JSON reference)
         recs = []
         last_ts = None
         first_ts = None
@@ -455,13 +775,25 @@ class Digester:
             if ts:
                 last_ts = ts
                 first_ts = first_ts or ts
+                y = ts_year(ts)
+                if y:
+                    self.years[y] += 1
             ts_at[no] = last_ts
+            if in_snap[no]:
+                continue
             text = TID_FIELD.sub("", text).strip()
             if not text:
                 continue
+            text, jkey, blob = split_json(text, self.json_min)
+            if blob is not None:
+                sha = hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()[:12]
+                self._json_out().write(f"{short_ts(last_ts)}\t{idx:03d}\t{no}\t{jkey}\t{sha}\t{len(blob)}\t"
+                                       f"{blob.replace(chr(9), ' ')}\n")
+                self.json_rows += 1
             tmpl = template_of(text)
             tid = template_id(tmpl)
-            recs.append((no, raw, text, last_ts, tid, ntok))
+            text = self._norm(text)
+            recs.append((no, raw, text, last_ts, tid, ntok, blob is not None))
             g = self.templates.get(tid)
             if g is None:
                 g = self.templates[tid] = {"template": tmpl, "count": 0, "tokens": 0, "streams": set(),
@@ -477,7 +809,7 @@ class Digester:
         keys: dict[str, list] = {}       # text -> [count, last line, last time, within the cap]
         variants: Counter = Counter()    # template id -> distinct texts seen (emitted candidates)
         capped: dict[str, dict] = {}     # template id -> lines past the cap, first / last line and time
-        for no, raw, text, ts, tid, _ in recs:
+        for no, raw, text, ts, tid, _, _ in recs:
             if any(rx.search(raw) for rx in self.keep):
                 s = "E"
             elif any(rx.search(raw) for rx in self.drop):
@@ -513,47 +845,44 @@ class Digester:
         for tid in supp:
             self.templates[tid]["suppressed_in"].add(name)
 
-        # ---- pass 2: the body, in the file's order
-        body: list[tuple[int, str | None, str]] = []   # (line no, time, text)
+        # ---- pass 2: the body, in the file's order: (line no, time, text, kind)
+        body: list[tuple[int, str | None, str, str]] = []
         emitted: set[str] = set()
         marked: set[str] = set()
-        for (no, raw, text, ts, tid, _), s in zip(recs, status):
+        for (no, raw, text, ts, tid, _, is_json), s in zip(recs, status):
             if s != "E":
                 if tid not in marked:
                     marked.add(tid)
                     d = supp[tid]
-                    body.append((no, ts, f"{no}| [suppressed T{tid} from here: x{d['count']} until L{d['last']} "
-                                         f"@{short_ts(d['last_ts'])}]"))
+                    body.append((no, ts, f"[suppressed T{tid} from here: x{d['count']} until L{d['last']} "
+                                         f"@{short_ts(d['last_ts'])}]", "supp"))
                 continue
             k = keys[text]
             if not k[3]:
                 if "c" + tid not in marked:
                     marked.add("c" + tid)
                     d = capped[tid]
-                    body.append((no, ts, f"{no}| [T{tid}: +{d['count']} more lines of this template "
-                                         f"until L{d['last']} @{short_ts(d['last_ts'])}]"))
+                    body.append((no, ts, f"[T{tid}: +{d['count']} more lines of this template "
+                                         f"until L{d['last']} @{short_ts(d['last_ts'])}]", "cap"))
                 continue
             if text in emitted:
                 continue
             emitted.add(text)
-            line = self._line(no, ts, self._cut(text))
+            line = self._cut(text)
             if k[0] > 1:
                 line += f" [x{k[0]}, last L{k[1]} @{short_ts(k[2])}]"
-            body.append((no, ts, line))
+            body.append((no, ts, line, "json" if is_json else "line"))
+
+        # ---- ovsdb snapshots: the state's changes in the body, counters and the full states aside
+        ovs_head: list[str] = []
+        if snaps:
+            self.ovs_streams += 1
+            ovs_head = self._ovsdb(idx, safe, snaps, body)
+            body.sort(key=lambda b: b[0])
 
         # ---- blocks of about equal tokens, for navigation
-        toks = self.c.counts([b[2] + "\n" for b in body])
-        total = sum(toks)
-        target = max(self.min_block, -(-total // self.n_blocks))
-        blocks: list[tuple[int, int]] = []
-        start, cur = 0, 0
-        for i, n in enumerate(toks):
-            if cur and cur + n > target:
-                blocks.append((start, i))
-                start, cur = i, 0
-            cur += n
-        if body:
-            blocks.append((start, len(body)))
+        rendered = [self._render(no, ts, text) for no, ts, text, _ in body]
+        blocks = partition(self.c.counts([r + "\n" for r in rendered]), self.n_blocks, self.min_block)
 
         def block_meta(k: int) -> tuple[int, int, str, str]:
             s, _ = blocks[k]
@@ -566,9 +895,7 @@ class Digester:
 
         # ---- header (the format's legend is in index.txt, once)
         raw_total = sum(raw_counts)
-        parts = re.split(r"[/\\]", name.split("!")[-1])
-        short_name = "/".join(p for p in parts[-3:] if p not in ("", "."))
-        head = [f"# DIGEST {short_name}: {len(lines):,} lines, {raw_total:,} tokens, "
+        head = [f"# DIGEST {_short_name(name)}: {len(lines):,} lines, {raw_total:,} tokens, "
                 f"{short_ts(first_ts)} .. {short_ts(last_ts)}"]
         if supp:
             head.append(f"# suppressed: {len(supp)} templates, {sum(d['count'] for d in supp.values()):,} lines")
@@ -578,6 +905,10 @@ class Digester:
         if capped:
             head.append(f"# capped (>{self.max_variants} variants): {len(capped)} templates, "
                         f"{sum(d['count'] for d in capped.values()):,} lines")
+        n_json = sum(1 for r in recs if r[6])
+        if n_json:
+            head.append(f"# JSON dumps: {n_json} lines, the JSON in json_dump.tsv (digest {idx:03d})")
+        head.extend(ovs_head)
         block_rows_at = len(head) + 1
         if many:
             head.append(f"# blocks ({len(blocks)}):")
@@ -593,19 +924,135 @@ class Digester:
             a, b, t0, t1 = metas[k]
             if many:
                 out_lines.append(f"=== B{k + 1:02d} | L{a}..L{b} | {t0} .. {t1} ===")
-            out_lines.extend(x[2] for x in body[s:e])
+            out_lines.extend(rendered[s:e])
         text_out = "\n".join(out_lines) + "\n"
         digest_tokens = self.c.count(text_out)
 
-        fname = f"{len(self.index) + 1:03d}_{_safe_name(name)}.digest.txt"
+        fname = f"{idx:03d}_{safe}.digest.txt"
         with open(os.path.join(self.out, fname), "w", encoding="utf-8") as f:
             f.write(text_out)
         self.index.append({"file": fname, "source": name, "lines": len(lines), "raw_tokens": raw_total,
                            "digest_tokens": digest_tokens, "first_ts": short_ts(first_ts),
                            "last_ts": short_ts(last_ts), "suppressed_lines": sum(d["count"] for d in supp.values()),
                            "blocks": len(blocks)})
+        if self.timeline and not (self.tl_exclude and self.tl_exclude.search(name)):
+            for no, ts, text, kind in body:
+                if kind in ("line", "snap") and ts:
+                    self.tl.append((ts, idx, no, text))
+
+    def _ovsdb(self, idx: int, safe: str, snaps: list, body: list) -> list[str]:
+        parsed = [parse_ovsdb(b) for _, _, b in snaps]
+        n = len(parsed)
+        os.makedirs(os.path.join(self.out, "snapshots"), exist_ok=True)
+
+        def snap_ts(date: str | None) -> str | None:
+            if not date:
+                return None
+            m = TS_ANY.search(date)
+            if not m:
+                return None
+            y = re.search(r"\b(\d{4})\s*$", date)
+            return f"{y.group(1)} {m.group(0)}" if y and RX_SYS.match(m.group(0)) else m.group(0)
+
+        files = []
+        for k in sorted({0, n - 1}):
+            fn = f"snapshots/{idx:03d}_{safe}.snap{k + 1:02d}.txt"
+            date, tables, text = parsed[k]
+            with open(os.path.join(self.out, fn), "w", encoding="utf-8") as f:
+                f.write(ovs_state_text(f"ovsdb state, snapshot {k + 1}/{n} @{date}, lines {snaps[k][0] + 2}.."
+                                       f"{snaps[k][1]} of the source", tables, text))
+            files.append(fn)
+        counters: dict = {}
+        quiet = 0
+        for k, (s, _, _) in enumerate(snaps):
+            date, tables, text = parsed[k]
+            no, ts = s + 2, snap_ts(date)
+            if k == 0:
+                body.append((no, ts, f"[ovsdb snapshot 1/{n} @{date}: full state in {files[0]}]", "snap"))
+                continue
+            events = ovs_changes(parsed[k - 1][1], tables, counters)
+            prev_text = set(parsed[k - 1][2])
+            cur_text = set(text)
+            events += [f"text + {t.strip()}" for t in text if t not in prev_text]
+            events += [f"text - {t.strip()}" for t in parsed[k - 1][2] if t not in cur_text]
+            if not events:
+                quiet += 1
+            for ev in events:
+                body.append((no, ts, self._cut(f"[ovsdb {k + 1}/{n}] {ev}"), "snap"))
+        d0, t0, _ = parsed[0]
+        rows = sum(len(r) for _, r in t0.values())
+        empty = sum(1 for _, r in t0.values() if not r)
+        head = [f"# ovsdb: {n} snapshots {d0} .. {parsed[-1][0]}; {len(t0)} tables ({empty} empty), {rows} rows; "
+                f"full state: {', '.join(files)}; {quiet} snapshots without a change but counters",
+                f"# ovsdb counters that changed (first -> last snapshot{', resets' if any(c[3] for c in counters.values()) else ''}):"]
+        by_row: dict[str, list[str]] = {}
+        for (row, field), (a, b, changes, resets) in counters.items():
+            delta = b - a
+            note = f" ({'+' if delta >= 0 else ''}{human(delta)}" + (f", {resets} resets" if resets else "") + ")"
+            by_row.setdefault(row, []).append(f"{field} {human(a)}->{human(b)}{note}")
+        for row in sorted(by_row):
+            items = by_row[row]
+            more = f"; +{len(items) - 8} more" if len(items) > 8 else ""
+            head.append(f"#   {row}: " + "; ".join(items[:8]) + more)
+        if not counters:
+            head.pop()
+        return head
+
+    # -- the run's files
+    def _write_timeline(self) -> dict:
+        year = self.years.most_common(1)[0][0] if self.years else datetime.now().year
+        items, untimed = [], 0
+        for ts, idx, no, text in self.tl:
+            dt = parse_ts(ts, year)
+            if dt is None:
+                untimed += 1
+                continue
+            items.append((dt, idx, no, text))
+        items.sort(key=lambda x: (x[0], x[1], x[2]))
+        rendered, stamps, day = [], [], None
+        for dt, idx, no, text in items:
+            if dt.date() != day:
+                day = dt.date()
+                rendered.append(f"--- {day.isoformat()} ---")
+                stamps.append(dt)
+            rendered.append(f"{dt:%H:%M:%S} [{idx:03d}:{no}] {text}")
+            stamps.append(dt)
+        blocks = partition(self.c.counts([r + "\n" for r in rendered]), self.n_blocks, self.min_block)
+        used = sorted({idx for _, idx, _, _ in items})
+        names = {i + 1: _short_name(e["source"], 1) for i, e in enumerate(self.index)}
+        excluded = [_short_name(e["source"], 1) for e in self.index
+                    if self.tl_exclude and self.tl_exclude.search(e["source"])]
+        head = [f"# TIMELINE: {len(items):,} lines from {len(used)} digests"
+                + (f", {items[0][0]:%Y-%m-%d %H:%M:%S} .. {items[-1][0]:%Y-%m-%d %H:%M:%S}" if items else "")
+                + "; times as written in the logs (time zones not converted)",
+                "# 'HH:MM:SS [NNN:line] text': NNN = digest NNN in index.txt, line = the original line in its source;",
+                "# suppressed templates, JSON dumps and ovsdb counters are only in the digests",
+                "# sources: " + "; ".join(f"{i:03d} {names[i]}" for i in used)]
+        if untimed or excluded:
+            head.append(f"# not here: {untimed} lines without a usable timestamp"
+                        + (f"; excluded files: {', '.join(excluded)}" if excluded else ""))
+        many = len(blocks) > 1
+        rows_at = len(head) + 1
+        if many:
+            head.append(f"# blocks ({len(blocks)}):")
+            head.extend([""] * len(blocks))
+        pos = len(head) + 1
+        out = []
+        for k, (s, e) in enumerate(blocks):
+            t0, t1 = f"{stamps[s]:%Y-%m-%d %H:%M:%S}", f"{stamps[e - 1]:%Y-%m-%d %H:%M:%S}"
+            if many:
+                head[rows_at + k] = f"#   T{k + 1:02d} {t0} .. {t1}  timeline line {pos}"
+                out.append(f"=== T{k + 1:02d} | {t0} .. {t1} ===")
+            out.extend(rendered[s:e])
+            pos += (1 if many else 0) + (e - s)
+        text_out = "\n".join(head + out) + "\n"
+        with open(os.path.join(self.out, "timeline.txt"), "w", encoding="utf-8") as f:
+            f.write(text_out)
+        return {"lines": len(items), "tokens": self.c.count(text_out), "blocks": len(blocks), "untimed": untimed}
 
     def finish(self) -> dict:
+        if self._json_f is not None:
+            self._json_f.close()
         raw = sum(e["raw_tokens"] for e in self.index)
         dig = sum(e["digest_tokens"] for e in self.index)
         with open(os.path.join(self.out, "index.txt"), "w", encoding="utf-8") as f:
@@ -613,16 +1060,21 @@ class Digester:
                     f"({100 * dig / max(raw, 1):.1f}%)\n"
                     "#\n"
                     "# How to read a digest:\n"
-                    "#  - every body line is '<original line no>| <text>'; timestamps and [tid=N] are removed;\n"
-                    "#    the original lines are at those numbers in the source file (sed -n 'A,Bp' file)\n"
+                    "#  - every body line is '<original line no>| <text>'; timestamps and [tid=N] are removed,\n"
+                    "#    UUIDs shortened to 8 hex digits; the original lines are at those numbers in the source\n"
                     "#  - '[xN, last L.. @time]': N identical lines folded into the first one\n"
                     f"#  - templates with {self.spam_count}+ lines in a file (or matching --drop) are suppressed: the\n"
                     "#    header lists them (count, line and time range, example) and '[suppressed T.. from here ...]'\n"
                     "#    stands at the first one; templates.tsv has every template of the run, ids stable across runs\n"
                     f"#  - '[T..: +N more lines ...]': a template had more than {self.max_variants} different lines;\n"
                     f"#    lines longer than {self.max_chars} chars are cut ('...[+N chars]')\n"
+                    "#  - '<json in json_dump.tsv>': a JSON dump moved out (time, digest, line, key, sha256, JSON)\n"
+                    "#  - '[ovsdb k/n] ...': what changed in snapshot k of a periodic ovsdb dump (rows +/-, values\n"
+                    "#    old->new, other text +/-); the full first / last state are in snapshots/, the counters\n"
+                    "#    (numeric values) are summed up in the digest's header\n"
                     "#  - a long digest is split into blocks: '=== Bnn | L..L | time .. time ===', listed in its header\n"
                     "#    with their line in the digest file; read the block of the problem's time, then earlier ones\n"
+                    "#  - timeline.txt: the digests' lines in time order, 'HH:MM:SS [NNN:line] text'\n"
                     "#\n"
                     "# file | digest tokens | raw tokens | kept % | lines | time span | source\n")
             for e in self.index:
@@ -632,11 +1084,14 @@ class Digester:
         with open(os.path.join(self.out, "templates.tsv"), "w", encoding="utf-8") as f:
             f.write("id\tcount\traw_tokens\tstreams\tsuppressed_in\ttemplate\texample\n")
             for tid, g in sorted(self.templates.items(), key=lambda kv: -kv[1]["tokens"]):
-                clean = lambda s: s.replace("\t", " ")  # noqa: E731
+                tpl = g["template"].replace("\t", " ")
+                ex = g["example"].replace("\t", " ")
                 f.write(f"T{tid}\t{g['count']}\t{g['tokens']}\t{len(g['streams'])}\t{len(g['suppressed_in'])}\t"
-                        f"{clean(g['template'])}\t{clean(g['example'])}\n")
+                        f"{tpl}\t{ex}\n")
+        tl = self._write_timeline() if self.timeline else None
         return {"dir": self.out, "streams": len(self.index), "raw_tokens": raw, "digest_tokens": dig,
-                "templates": len(self.templates), "files": self.index}
+                "templates": len(self.templates), "json_lines": self.json_rows, "ovsdb_streams": self.ovs_streams,
+                "timeline": tl, "files": self.index}
 
 
 def print_digest_summary(d: dict, top: int, prefill_tps: list[float]) -> None:
@@ -645,6 +1100,15 @@ def print_digest_summary(d: dict, top: int, prefill_tps: list[float]) -> None:
     print(f"  raw {raw:,} tokens -> digests {dig:,} tokens ({100 * dig / max(raw, 1):.1f}%)")
     cols = "  ".join(f"{int(s)} tok/s: {fmt_time(dig / s)}" for s in prefill_tps)
     print(f"  reading every digest once: {cols}")
+    if d["json_lines"]:
+        print(f"  JSON dumps moved out: {d['json_lines']:,} lines -> json_dump.tsv")
+    if d["ovsdb_streams"]:
+        print(f"  ovsdb dump files: {d['ovsdb_streams']} (changes in the digest, full states in snapshots/)")
+    tl = d.get("timeline")
+    if tl:
+        cols = "  ".join(f"{int(s)} tok/s: {fmt_time(tl['tokens'] / s)}" for s in prefill_tps)
+        print(f"  timeline.txt: {tl['lines']:,} lines, {tl['tokens']:,} tokens, {tl['blocks']} blocks"
+              + (f" ({tl['untimed']} lines without a timestamp left out)" if tl["untimed"] else "") + f"; {cols}")
     print(f"  {'digest':>9} {'raw':>10} {'kept':>6} {'blocks':>6}  file")
     for e in sorted(d["files"], key=lambda e: -e["digest_tokens"])[:top]:
         print(f"  {e['digest_tokens']:>9,} {e['raw_tokens']:>10,} {100 * e['digest_tokens'] / max(e['raw_tokens'], 1):5.1f}%"
@@ -820,6 +1284,10 @@ def main() -> int:
     dg.add_argument("--max-variants", type=int, default=20,
                     help="different lines kept of one template in one file; the rest one marker (default 20)")
     dg.add_argument("--max-line-chars", type=int, default=300, help="cut longer lines (default 300; 0 = never)")
+    dg.add_argument("--json-min-chars", type=int, default=200,
+                    help="a JSON dump this long or longer goes to json_dump.tsv (default 200; 0 = never)")
+    dg.add_argument("--full-uuids", action="store_true", help="keep UUIDs whole (default: first 8 hex digits)")
+    dg.add_argument("--keep-spaces", action="store_true", help="keep runs of spaces (default: collapsed to two)")
     dg.add_argument("--blocks", type=int, default=20, help="navigation blocks a digest, about (default 20)")
     dg.add_argument("--min-block-tokens", type=int, default=1000, help="smallest block (default 1000 tokens)")
     dg.add_argument("--line-time", action="store_true", help="keep HH:MM:SS on every body line (costs tokens)")
@@ -828,6 +1296,8 @@ def main() -> int:
     dg.add_argument("--keep-file", action="append", metavar="FILE", help="a file of --keep regexes, one a line")
     dg.add_argument("--drop", action="append", metavar="REGEX", help="lines matching are always suppressed")
     dg.add_argument("--drop-file", action="append", metavar="FILE", help="a file of --drop regexes, one a line")
+    dg.add_argument("--no-timeline", action="store_true", help="do not write timeline.txt")
+    dg.add_argument("--timeline-exclude", metavar="REGEX", help="files whose name matches stay off the timeline")
     og = ap.add_argument_group("output")
     og.add_argument("--encoding", default="utf-8", help="log text encoding (undecodable bytes are replaced)")
     og.add_argument("--top-files", type=int, default=20)
@@ -839,7 +1309,7 @@ def main() -> int:
     try:
         digester = Digester(counter, args) if args.digest else None
     except re.error as e:
-        sys.exit(f"bad --keep / --drop regex: {e}")
+        sys.exit(f"bad --keep / --drop / --timeline-exclude regex: {e}")
     a = Analysis(counter, digester)
     for name, f in iter_sources(args.paths):
         a.add_stream(name, f, args.encoding)
